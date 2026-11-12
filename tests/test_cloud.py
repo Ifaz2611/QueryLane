@@ -210,6 +210,26 @@ class CloudResponseTests(unittest.TestCase):
         self.assertEqual(call.call_count, 0)  # stopped before any paid call
         self.assertEqual(self.client.budget_exceeded_count(), 1)
 
+    def test_category_tokens_are_attributed_per_call_not_by_delta(self):
+        """tokens_by_category must sum to total_tokens even across categories.
+
+        Attribution happens inside _call() under the same lock as the global
+        counter, so concurrent answers cannot double-count shared windows.
+        """
+        self.client._client = mock.Mock()
+        # EXPR content lets math parse on the first call (one billed call each).
+        self.client._client.chat.completions.create.return_value = _response(
+            "EXPR: 1 + 1 | UNIT: none", total_tokens=10
+        )
+        self.client.answer("factual", "Why?")
+        self.client.answer("math", "What is 1 + 1?")
+        self.assertEqual(self.client.tokens_by_category()["factual"], 10)
+        self.assertEqual(self.client.tokens_by_category()["math"], 10)
+        self.assertEqual(
+            sum(self.client.tokens_by_category().values()),
+            self.client.total_tokens(),
+        )
+
 
 class CloudRetryTests(unittest.TestCase):
     def setUp(self):

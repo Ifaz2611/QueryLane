@@ -182,9 +182,12 @@ def main():
     if args.status or not args.answers:
         from agent import local
         print("=== Local Category Promotion Gate Status ===")
-        for cat in ("math", "ner", "factual", "sentiment", "summarization", "logic"):
+        for cat in (
+            "math", "ner", "factual", "sentiment",
+            "summarization", "logic", "code_debug", "code_gen",
+        ):
             proven = local.category_proven(cat)
-            tps_bar = local._CATEGORY_MIN_TPS.get(cat, local.MIN_TOKENS_PER_SEC)
+            tps_bar = local.category_tps_bar(cat)
             status = "PROVEN / ACTIVE" if proven and tps_bar < 90.0 else "UNPROVEN / GATED (cloud only)"
             print(f"  {cat:15s} TPS bar: {tps_bar:<6.1f} Status: {status}")
         print("\nPolicy:")

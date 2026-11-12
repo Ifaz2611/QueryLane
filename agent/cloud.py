@@ -209,7 +209,6 @@ class CloudClient:
 
     def answer(self, category: str, prompt: str) -> str:
         prompt = strip_instruction(category, prompt)
-        tokens_before = self._total_tokens
         deadline = time.time() + self.task_budget
         try:
             if category == "math":
@@ -234,11 +233,10 @@ class CloudClient:
                 prompts.SPECS[category], category, prompt, deadline
             )
         finally:
-            used = max(0, self._total_tokens - tokens_before)
+            # Token attribution happens inside _call(), where the provider's
+            # usage object is known; diffing the shared counter here would
+            # double-count tokens across concurrent workers.
             with self._lock:
-                self._category_tokens[category] = (
-                    self._category_tokens.get(category, 0) + used
-                )
                 self._category_calls[category] = (
                     self._category_calls.get(category, 0) + 1
                 )
@@ -257,7 +255,8 @@ class CloudClient:
                     self._note_budget_exceeded(category)
                     return ""  # partial budget is spent; caller escalates
                 text, error = self._call_with_retries(
-                    model, spec.system, prompt, max_tokens, effort, deadline
+                    model, spec.system, prompt, max_tokens, effort, deadline,
+                    category=category,
                 )
                 if text:
                     return text
@@ -267,7 +266,8 @@ class CloudClient:
                     # up on the model.
                     if effort and getattr(error, "status_code", None) == 400:
                         text, error = self._call_with_retries(
-                            model, spec.system, prompt, max_tokens, None, deadline
+                            model, spec.system, prompt, max_tokens, None, deadline,
+                            category=category,
                         )
                         if text:
                             return text
@@ -281,7 +281,9 @@ class CloudClient:
             return ""
         raise RuntimeError(f"all models failed for {category}: {last_error}")
 
-    def _call_with_retries(self, model, system, user, max_tokens, effort, deadline=None):
+    def _call_with_retries(
+        self, model, system, user, max_tokens, effort, deadline=None, category=None
+    ):
         """Returns (text, error). error is set only for model-level failures
         (bad id, undeployed, 4xx) that should skip to the next model.
 
@@ -293,7 +295,10 @@ class CloudClient:
             deadline = time.time() + self.task_budget
         for attempt in range(1 + _TRANSIENT_RETRIES):
             try:
-                return self._call(model, system, user, max_tokens, effort), None
+                return (
+                    self._call(model, system, user, max_tokens, effort, category=category),
+                    None,
+                )
             except RateLimitError as exc:
                 self._sleep_before_retry(attempt, "rate_limit", model, deadline, exc)
             except APIStatusError as exc:
@@ -348,7 +353,7 @@ class CloudClient:
             level="warning",
         )
 
-    def _call(self, model, system, user, max_tokens, effort="none"):
+    def _call(self, model, system, user, max_tokens, effort="none", category=None):
         # reasoning_effort goes through extra_body to bypass client-side
         # validation; "none" fully disables thinking on kimi/minimax and is
         # the single biggest completion-token saver.
@@ -370,6 +375,12 @@ class CloudClient:
         with self._lock:
             self._calls += 1
             self._total_tokens += totals["total"]
+            if category:
+                # Attributed per actual API call, so concurrent answers for
+                # different categories can never double-count each other.
+                self._category_tokens[category] = (
+                    self._category_tokens.get(category, 0) + totals["total"]
+                )
         text = response_text(response)
         if not text:
             with self._lock:

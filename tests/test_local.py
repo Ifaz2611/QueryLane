@@ -184,6 +184,18 @@ class LocalAnswerTests(LocalTestBase):
         with mock.patch.object(local, "ready", return_value=False):
             self.assertEqual(local.answer("factual", "A prompt"), "")
 
+    def test_answer_enforces_the_category_tps_bar(self):
+        """Direct callers must not bypass category_enabled's speed gate."""
+        fake = _FakeLlama("Answer")
+        local._llm = fake
+        local._tps = 1.0  # below the factual bar (1.3) but above math (0.4)
+        local._speed_ok = True
+        with mock.patch.object(local, "ready", return_value=True):
+            self.assertEqual(local.answer("factual", "A prompt"), "")
+            self.assertEqual(local.answer("math", "EXPR: 1 + 1 | UNIT: none"), "")
+        # math generated (bad expr -> ""), factual never reached the model
+        self.assertEqual(len(fake.calls), 1)
+
     def test_math_answer_is_evaluated_with_pal(self):
         answer, fake = self._run_answer(
             "EXPR: 2 + 3 * 4 | UNIT: items", category="math"
@@ -197,9 +209,9 @@ class LocalAnswerTests(LocalTestBase):
         self.assertEqual(answer, "")
 
     def test_generation_cap_scales_with_measured_speed(self):
-        _, fake = self._run_answer("Answer", "factual", tps=1.0)
-        # factual cap is 200, but 75 seconds at 1 tok/s is the hard ceiling.
-        self.assertEqual(fake.calls[0]["max_tokens"], 75)
+        _, fake = self._run_answer("Answer", "factual", tps=2.0)
+        # factual cap is 200, but 75 seconds at 2 tok/s is the hard ceiling.
+        self.assertEqual(fake.calls[0]["max_tokens"], 150)
 
     def test_answer_passes_system_and_prompt_to_model(self):
         _, fake = self._run_answer("Answer", "sentiment", tps=10.0)
@@ -304,7 +316,7 @@ class CategoryBudgetAndProofTests(LocalTestBase):
         """answer() records elapsed time both globally and per category."""
         fake = _FakeLlama("Answer: 42")
         local._llm = fake
-        local._tps = 1.0
+        local._tps = 2.0  # clears the factual TPS bar (1.3)
         local._speed_ok = True
 
         with mock.patch.object(local, "ready", return_value=True), mock.patch.object(
@@ -354,6 +366,24 @@ class CategoryBudgetAndProofTests(LocalTestBase):
             local._speed_ok = True
             local._tps = 100.0
             self.assertTrue(local.category_enabled("summarization"))
+
+    def test_proven_category_uses_a_real_tps_bar(self):
+        """A proven category must clear its proven bar, not the 99.0 placeholder."""
+        with mock.patch.dict(local.os.environ, {"PROVE_LOCAL_SUMMARIZATION": "1"}):
+            local._speed_ok = True
+            local._tps = 1.0  # below the proven summarization bar (1.3)
+            self.assertFalse(local.category_enabled("summarization"))
+            local._tps = 2.0
+            self.assertTrue(local.category_enabled("summarization"))
+
+    def test_unproven_code_categories_are_gated(self):
+        """code_debug/code_gen stay cloud-only until proven like summ/logic."""
+        local._speed_ok = True
+        local._tps = 100.0
+        self.assertFalse(local.category_proven("code_debug"))
+        self.assertFalse(local.category_proven("code_gen"))
+        self.assertFalse(local.category_enabled("code_debug"))
+        self.assertFalse(local.category_enabled("code_gen"))
 
 
 if __name__ == "__main__":

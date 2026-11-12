@@ -273,6 +273,42 @@ class DuplicateTaskIdTests(unittest.TestCase):
         self.assertEqual([task["prompt"] for task in unique], ["first", "other"])
         self.assertEqual(duplicates, 1)
 
+    def test_missing_task_id_rows_are_answered_independently(self):
+        """Rows without task_id must not collapse onto a shared "" key."""
+
+        class PerPromptCloud(FakeCloud):
+            def answer(self, category, prompt):
+                self.answered.append((category, prompt))
+                return f"ans:{prompt}"
+
+        cloud = PerPromptCloud()
+        tasks = [
+            {"prompt": "first question"},
+            {"task_id": "b", "prompt": "named task"},
+            {"prompt": "second question"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks_path = os.path.join(tmp, "tasks.json")
+            output_path = os.path.join(tmp, "results.json")
+            with open(tasks_path, "w", encoding="utf-8") as fh:
+                json.dump(tasks, fh)
+            env = {"TASKS_PATH": tasks_path, "RESULTS_PATH": output_path}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                main_module, "CloudClient"
+            ) as client_cls, mock.patch.object(
+                main_module.local_model, "preload"
+            ):
+                client_cls.from_env.return_value = cloud
+                self.assertEqual(main_module.main([]), 0)
+            with open(output_path, encoding="utf-8") as fh:
+                results = json.load(fh)
+
+        self.assertEqual(
+            [row["answer"] for row in results],
+            ["ans:first question", "ans:named task", "ans:second question"],
+        )
+        self.assertEqual(len(cloud.answered), 3)  # every row billed once
+
     def test_main_answers_each_duplicate_once_and_keeps_every_row(self):
         cloud = FakeCloud("shared answer")
         tasks = [

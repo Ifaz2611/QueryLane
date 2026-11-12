@@ -124,14 +124,19 @@ def reset_budgets() -> None:
         _category_time_spent.clear()
 
 
+# Generative categories with no A/B proof yet stay local-ineligible until a
+# fine-tune evaluation clears them (LOCAL_PROVEN_CATEGORIES / PROVE_LOCAL_*).
+_UNPROVEN_CATEGORIES = ("summarization", "logic", "code_debug", "code_gen")
+
+
 def category_proven(category: str) -> bool:
     """True if this category is proven by fine-tune A/B evaluation.
 
-    Local summarization and logic regressed in earlier A/B runs (summarization:
-    0/5 due to hallucination/length violations; v14 logic: 0/5 deduction failures).
-    Both are blocked by default until an explicit fine-tune evaluation proves them.
+    Local summarization, logic, and code generation regressed or were never
+    validated in earlier A/B runs. They are blocked by default until an
+    explicit fine-tune evaluation proves them.
     """
-    if category in ("summarization", "logic"):
+    if category in _UNPROVEN_CATEGORIES:
         if category in PROVEN_CATEGORIES:
             return True
         env_flag = os.environ.get(f"PROVE_LOCAL_{category.upper()}", "").lower()
@@ -147,8 +152,19 @@ _CATEGORY_MIN_TPS = {
     "ner": 0.9,
     "factual": 1.3,
     "sentiment": 0.9,
-    "summarization": 99.0,  # never local (measured regression)
-    "logic": 99.0,          # never local (measured 0/5)
+    "summarization": 99.0,  # never local until proven (measured regression)
+    "logic": 99.0,          # never local until proven (measured 0/5)
+    "code_debug": 99.0,     # never local until proven (no A/B evidence)
+    "code_gen": 99.0,       # never local until proven (no A/B evidence)
+}
+
+# A 99.0 bar means "unproven"; once a category is proven by A/B evaluation it
+# still needs enough speed for a full generation, so it gets a real bar here.
+_PROVEN_CATEGORY_MIN_TPS = {
+    "summarization": 1.3,
+    "logic": 1.5,
+    "code_debug": 1.5,
+    "code_gen": 1.5,
 }
 
 # Few-shot examples are free locally; use them to steady the small model.
@@ -184,6 +200,11 @@ _LOCAL_SYSTEM = {
         "Work through the constraints step by step, keeping each step short. "
         "End with a final line 'Answer: <value>'."
     ),
+    "code_debug": (
+        "One short sentence naming the bug, then only the corrected code. "
+        "No comments or explanation."
+    ),
+    "code_gen": "Only the code. No comments, docstrings, examples, or explanation.",
 }
 
 # Optional example turns inserted before the real prompt, per category.
@@ -214,6 +235,8 @@ _MAX_TOKENS = {
     "factual": 200,
     "math": 60,  # program-aided: one short EXPR line
     "logic": 400,
+    "code_debug": 400,
+    "code_gen": 400,
 }
 
 LOCAL_N_CTX = int(os.environ.get("LOCAL_N_CTX", "2048"))
@@ -363,15 +386,29 @@ def ready() -> bool:
     return _speed_ok is True and spent < TIME_BUDGET
 
 
+def category_tps_bar(category: str) -> float:
+    """TPS bar for a category.
+
+    The 99.0 placeholder bars mark unproven generative categories; once one is
+    proven by A/B evaluation it falls back to its proven bar so the gate is
+    actually reachable (previously proven categories could never enable).
+    """
+    bar = _CATEGORY_MIN_TPS.get(category, MIN_TOKENS_PER_SEC)
+    if bar >= 99.0 and category_proven(category):
+        return _PROVEN_CATEGORY_MIN_TPS.get(category, MIN_TOKENS_PER_SEC)
+    return bar
+
+
 def category_enabled(category: str) -> bool:
     """Whether the measured speed clears this category's bar, its category-level
     fallback budget has not been exhausted, and (for unproven categories like
-    summarization and logic) it has been proven by an A/B evaluation."""
+    summarization, logic, and code generation) it has been proven by an A/B
+    evaluation."""
     if not ready():
         return False
     if not category_proven(category):
         return False
-    if _tps < _CATEGORY_MIN_TPS.get(category, MIN_TOKENS_PER_SEC):
+    if _tps < category_tps_bar(category):
         return False
     with _budget_lock:
         if _category_time_spent.get(category, 0.0) >= category_budget(category):
@@ -505,8 +542,10 @@ def answer_ok(category: str, answer: str, prompt: str = "") -> bool:
 
 def answer(category: str, prompt: str) -> str:
     global _time_spent
-    if not ready() or not category_proven(category):
-        return ""  # budget exhausted, unproven, or too slow; caller falls back to cloud
+    # Full gate, not just ready()+proven: direct callers (eval scripts,
+    # embedders) must not bypass the per-category TPS bar or budget either.
+    if not category_enabled(category):
+        return ""  # gated off (speed/proof/budget); caller falls back to cloud
     if is_prompt_too_long(prompt, category):
         return ""  # context overflow guard: immediately escalate without burning local budget
     with _budget_lock:

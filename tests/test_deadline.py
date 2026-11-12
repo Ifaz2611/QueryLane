@@ -36,6 +36,34 @@ class _TimeoutFuture:
         raise TimeoutError("deadline exceeded")
 
 
+class _DoneFuture:
+    def __init__(self, entry):
+        self._entry = entry
+
+    def done(self):
+        return True
+
+    def result(self, timeout=None):
+        return self._entry
+
+
+class _LatePool:
+    """Pool whose first future finished and the rest are still running."""
+
+    def __init__(self, max_workers=4):
+        self._count = 0
+        self.shutdown_args = None
+
+    def submit(self, fn, *args):
+        self._count += 1
+        if self._count == 1:
+            return _DoneFuture({"task_id": "a", "answer": "late answer"})
+        return _TimeoutFuture()
+
+    def shutdown(self, wait=True, cancel_futures=False):
+        self.shutdown_args = (wait, cancel_futures)
+
+
 class _FakePool:
     def __init__(self, max_workers=4):
         self.max_workers = max_workers
@@ -87,6 +115,43 @@ class DeadlineTests(unittest.TestCase):
 
         self.assertEqual([row["task_id"] for row in results], ["a", "b"])
         self.assertEqual([row["answer"] for row in results], ["", ""])
+        self.assertEqual(pool.shutdown_args, (False, True))
+
+    def test_finished_futures_are_collected_after_the_deadline(self):
+        """Past the deadline, done futures still yield answers; pending ones
+        are abandoned without a serial 1s poll per task."""
+        pool = _LatePool()
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks_path = os.path.join(tmp, "tasks.json")
+            output_path = os.path.join(tmp, "results.json")
+            with open(tasks_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    [
+                        {"task_id": "a", "prompt": "What is 2 + 2?"},
+                        {"task_id": "b", "prompt": "Name a planet."},
+                    ],
+                    fh,
+                )
+            with mock.patch.dict(
+                os.environ,
+                {"TASKS_PATH": tasks_path, "RESULTS_PATH": output_path},
+            ), mock.patch.object(
+                main_module, "ThreadPoolExecutor", return_value=pool
+            ), mock.patch.object(
+                main_module, "DEADLINE_SECONDS", -1.0
+            ), mock.patch.object(
+                main_module, "CloudClient", FakeCloud
+            ), mock.patch.object(
+                local_model, "preload"
+            ):
+                self.assertEqual(main_module.main(), 0)
+
+            with open(output_path, encoding="utf-8") as fh:
+                results = json.load(fh)
+
+        self.assertEqual(
+            [row["answer"] for row in results], ["late answer", ""]
+        )
         self.assertEqual(pool.shutdown_args, (False, True))
 
 

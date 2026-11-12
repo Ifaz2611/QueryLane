@@ -351,6 +351,16 @@ def main(argv=None) -> int:
             flush=True,
         )
         obs.log_event("duplicate_task_ids", count=duplicates, level="warning")
+    missing_ids = sum(
+        1 for task in tasks if str(task.get("_qid", "")).startswith("\x00")
+    )
+    if missing_ids:
+        print(
+            f"input has {missing_ids} task(s) without task_id; answering each row",
+            file=sys.stderr,
+            flush=True,
+        )
+        obs.log_event("missing_task_ids", count=missing_ids, level="warning")
 
     cloud = None
     if dry_run:
@@ -365,12 +375,12 @@ def main(argv=None) -> int:
         local_model.preload()  # load + speed-calibrate in the background
 
     # Every id is present even if a worker never finishes.
-    results = {str(task.get("task_id", "")): "" for task in unique_tasks}
+    results = {_result_key(task): "" for task in unique_tasks}
 
     if dry_run:
         for task in unique_tasks:
             entry = dry_run_entry(task)
-            results[entry["task_id"]] = entry["answer"]
+            results[_result_key(task)] = entry["answer"]
     else:
         _answer_batch(cloud, unique_tasks, results, start)
 
@@ -379,7 +389,7 @@ def main(argv=None) -> int:
     output = [
         {
             "task_id": str(task.get("task_id", "")),
-            "answer": results[str(task.get("task_id", ""))],
+            "answer": results[_result_key(task)],
         }
         for task in tasks
     ]
@@ -427,15 +437,25 @@ def _answer_batch(cloud, tasks: list, results: dict, start: float) -> None:
     # and hard-exit in __main__.
     pool = ThreadPoolExecutor(max_workers=MAX_WORKERS)
     futures = {
-        pool.submit(answer_task, cloud, task): str(task.get("task_id", ""))
+        pool.submit(answer_task, cloud, task): (
+            str(task.get("task_id", "")),
+            _result_key(task),
+        )
         for task in ordered
     }
     try:
-        for future, task_id in futures.items():
+        for future, (task_id, key) in futures.items():
             remaining = DEADLINE_SECONDS - (time.time() - start)
             try:
-                entry = future.result(timeout=max(remaining, 1.0))
-                results[entry["task_id"]] = entry["answer"]
+                if remaining <= 0:
+                    # Past the deadline: collect answers that already finished
+                    # without serially polling each unfinished future (which
+                    # could add seconds per task past the harness kill).
+                    done = getattr(future, "done", None)
+                    if not (done and done()):
+                        continue
+                entry = future.result(timeout=max(remaining, 0.05))
+                results[key] = entry["answer"]
             except Exception as exc:
                 print(f"[{task_id}] gave up: {exc}", flush=True)
                 obs.log_event(
@@ -500,18 +520,49 @@ def _print_usage(stream=None) -> None:
     )
 
 
+def _row_key(task: dict, index: int) -> str:
+    """Dedupe/results key for one input row.
+
+    Rows without a usable ``task_id`` get a unique synthetic key so each is
+    answered and reported independently instead of collapsing onto the ""
+    key and silently sharing one answer.
+    """
+    raw = task.get("task_id")
+    key = "" if raw is None else str(raw)
+    return key if key else f"\x00missing:{index}"
+
+
+def _result_key(task: dict) -> str:
+    """Key under which a row's answer is stored in ``results``.
+
+    ``_dedupe_tasks`` stamps every input row with ``_qid``; callers that skip
+    it (direct ``answer_task``/``dry_run_entry`` use) fall back to task_id.
+    """
+    qid = task.get("_qid")
+    if qid:
+        return qid
+    raw = task.get("task_id")
+    return "" if raw is None else str(raw)
+
+
 def _dedupe_tasks(tasks: list):
     """Collapse rows that repeat a task_id, keeping the first occurrence.
 
-    Returns ``(unique_tasks, duplicate_count)``. Duplicates are dropped so each
-    id is billed and answered once; the output rows for dropped duplicates are
-    rebuilt from the first task's answer because results are keyed by task_id.
+    Every row is stamped with ``_qid`` (its task_id, or a unique synthetic key
+    when the id is missing). Duplicates are dropped so each id is billed and
+    answered once; the output rows for dropped duplicates are rebuilt from the
+    first task's answer because results are keyed by task_id. Returns
+    ``(unique_tasks, duplicate_count)``.
     """
     unique = []
     seen = set()
     duplicates = 0
-    for task in tasks:
-        key = str(task.get("task_id", ""))
+    for index, task in enumerate(tasks):
+        key = _row_key(task, index)
+        task["_qid"] = key
+        if key.startswith("\x00"):
+            unique.append(task)  # missing id: can never duplicate another row
+            continue
         if key in seen:
             duplicates += 1
             continue
