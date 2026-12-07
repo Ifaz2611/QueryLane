@@ -357,6 +357,28 @@ specialist precision/coverage, new categories (see
 [docs/adding-a-category.md](docs/adding-a-category.md)), routing improvements,
 and test coverage.
 
+## Acknowledgments
+
+QueryLane builds on the work of many open-source projects and model
+communities. Special thanks to:
+
+**Libraries**
+
+- [OpenAI Python SDK](https://github.com/openai/openai-python) — cloud inference client
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) / [llama-cpp-python](https://github.com/abetlen/llama-cpp-python) — local GGUF inference
+- [ONNX Runtime](https://github.com/microsoft/onnxruntime) — ONNX specialist execution
+- [Hugging Face Tokenizers](https://github.com/huggingface/tokenizers) — fast tokenization
+- [NumPy](https://github.com/numpy/numpy) — numerical computing
+- [Transformers](https://github.com/huggingface/transformers), [TRL](https://github.com/huggingface/trl), [PEFT](https://github.com/huggingface/peft), [Datasets](https://github.com/huggingface/datasets), [Accelerate](https://github.com/huggingface/accelerate), [SentencePiece](https://github.com/google/sentencepiece) — fine-tuning pipeline
+- [Unsloth](https://github.com/unslothai/unsloth) — Colab fine-tuning notebooks
+
+**Models & datasets**
+
+- [Qwen2.5](https://huggingface.co/Qwen) (Alibaba) — base models for the local lane and fine-tuning
+- [dslim/bert-base-NER](https://huggingface.co/dslim/bert-base-NER) — NER specialist weights
+- [DistilBERT SST-2](https://huggingface.co/distilbert/distilbert-base-uncased-finetuned-sst-2-english) ([GLUE](https://gluebenchmark.com/) benchmark) — sentiment specialist weights
+- [Fireworks AI](https://fireworks.ai) — cloud inference provider
+
 ## License
 
 [MIT](LICENSE)
